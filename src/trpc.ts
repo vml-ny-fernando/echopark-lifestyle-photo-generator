@@ -111,6 +111,7 @@ const EXPOSED_CODE_BY_STATUS: Readonly<Record<number, TRPC_ERROR_CODE_KEY>> = {
   413: 'PAYLOAD_TOO_LARGE',
   422: 'UNPROCESSABLE_CONTENT',
   429: 'TOO_MANY_REQUESTS',
+  503: 'SERVICE_UNAVAILABLE',
 };
 
 /**
@@ -234,7 +235,10 @@ function bayErrorShape<
     });
     next = {
       ...next,
-      message: `Something went wrong on our side. If it keeps happening, share reference ${ref}.`,
+      // An exposed 5xx (storage unavailable) already says what is wrong.
+      message: exposed
+        ? `${next.message} (Reference ${ref}.)`
+        : `Something went wrong on our side. If it keeps happening, share reference ${ref}.`,
       data: { ...next.data, correlationId: ref },
     };
   }
