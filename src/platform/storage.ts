@@ -64,6 +64,39 @@ const s3 = bucket
     })
   : null;
 
+/**
+ * Storage itself failed (unreachable, paused, wrong keys, bucket gone), as
+ * opposed to one object being missing. It carries status 503 with
+ * `expose: true`, so tRPC shows testers this sentence instead of an anonymous
+ * "something went wrong" reference, and the cause is logged.
+ */
+export class StorageUnavailableError extends Error {
+  readonly status = 503;
+  readonly expose = true;
+  constructor(cause: unknown) {
+    super(
+      "Photo storage isn't answering, so the cast and scenes can't load. Try again in a minute. If it keeps happening, the storage project may be paused or its keys changed: open /api/storage-check for details.",
+      { cause }
+    );
+    this.name = 'StorageUnavailableError';
+  }
+}
+
+/**
+ * Runs one S3 call. A "missing object" error passes through unchanged
+ * (callers treat it as null); any other failure is logged with what S3 said
+ * and becomes a StorageUnavailableError.
+ */
+async function guard<T>(op: string, fn: () => Promise<T>): Promise<T> {
+  try {
+    return await fn();
+  } catch (err) {
+    if (isMissing(err) || err instanceof StorageUnavailableError) throw err;
+    console.error(`[storage] ${op} failed: ${describe(err)}`);
+    throw new StorageUnavailableError(err);
+  }
+}
+
 const localDir = path.resolve(env['LOCAL_STORAGE_DIR'] ?? '.data');
 
 export const storageBackend = s3 ? 's3' : 'local';
@@ -141,8 +174,8 @@ function contentTypeFor(key: string): string {
 export async function getObject(key: string): Promise<Uint8Array | null> {
   try {
     if (s3) {
-      const res = await s3.send(
-        new GetObjectCommand({ Bucket: bucket, Key: prefix + safeKey(key) })
+      const res = await guard('GetObject', () =>
+        s3.send(new GetObjectCommand({ Bucket: bucket, Key: prefix + safeKey(key) }))
       );
       return res.Body ? await res.Body.transformToByteArray() : null;
     }
@@ -165,13 +198,15 @@ export async function putObject(
 ): Promise<void> {
   const contentType = opts.contentType ?? contentTypeFor(key);
   if (s3) {
-    await s3.send(
-      new PutObjectCommand({
-        Bucket: bucket,
-        Key: prefix + safeKey(key),
-        Body: body,
-        ContentType: contentType,
-      })
+    await guard('PutObject', () =>
+      s3.send(
+        new PutObjectCommand({
+          Bucket: bucket,
+          Key: prefix + safeKey(key),
+          Body: body,
+          ContentType: contentType,
+        })
+      )
     );
     return;
   }
@@ -185,8 +220,8 @@ export async function putObject(
 export async function deleteObject(key: string): Promise<void> {
   try {
     if (s3) {
-      await s3.send(
-        new DeleteObjectCommand({ Bucket: bucket, Key: prefix + safeKey(key) })
+      await guard('DeleteObject', () =>
+        s3.send(new DeleteObjectCommand({ Bucket: bucket, Key: prefix + safeKey(key) }))
       );
       return;
     }
@@ -208,8 +243,8 @@ export async function headObject(
 } | null> {
   try {
     if (s3) {
-      const res = await s3.send(
-        new HeadObjectCommand({ Bucket: bucket, Key: prefix + safeKey(key) })
+      const res = await guard('HeadObject', () =>
+        s3.send(new HeadObjectCommand({ Bucket: bucket, Key: prefix + safeKey(key) }))
       );
       return { size: res.ContentLength ?? 0, contentType: res.ContentType };
     }
@@ -233,12 +268,14 @@ export async function list(dir = ''): Promise<string[]> {
     const keys: string[] = [];
     let token: string | undefined;
     do {
-      const res = await s3.send(
-        new ListObjectsV2Command({
-          Bucket: bucket,
-          Prefix: prefix + dir,
-          ContinuationToken: token,
-        })
+      const res = await guard('ListObjectsV2', () =>
+        s3.send(
+          new ListObjectsV2Command({
+            Bucket: bucket,
+            Prefix: prefix + dir,
+            ContinuationToken: token,
+          })
+        )
       );
       for (const o of res.Contents ?? []) {
         if (o.Key) keys.push(o.Key.slice(prefix.length));
@@ -347,7 +384,17 @@ export function mediaRedirect(keyOf: (ctx: Koa.ParameterizedContext & { params: 
       ctx.status = 400;
       return;
     }
-    let head = await headObject(key);
+    let head;
+    try {
+      head = await headObject(key);
+    } catch (err) {
+      if (!(err instanceof StorageUnavailableError)) throw err;
+      ctx.status = 503;
+      ctx.set('Cache-Control', 'no-store');
+      ctx.set('Retry-After', '30');
+      ctx.body = err.message;
+      return;
+    }
     if (!head && /^vehicles\/.+-thumb\.jpg$/.test(key)) {
       key = key.replace(/-thumb\.jpg$/, '.jpg');
       head = await headObject(key);
@@ -424,6 +471,7 @@ export function documentStore<T>({ prefix: docPrefix }: { prefix: string }) {
 // Diagnostics: GET /api/storage-check (signed-in testers only).
 
 function describe(err: unknown): string {
+  if (err instanceof StorageUnavailableError) return describe(err.cause);
   const e = err as Error & { Code?: string; $metadata?: { httpStatusCode?: number } };
   return [e?.name, e?.Code, e?.$metadata?.httpStatusCode, e?.message]
     .filter((x) => x !== undefined && x !== '')
@@ -451,6 +499,28 @@ export async function storageCheckRoute(ctx: Koa.Context): Promise<void> {
     const extra = files.filter((f) => !VEHICLES.some((v) => [vehicleThumbKey(v.id), ...keysFor(v.id, 1), ...angleNums.flatMap((n) => keysFor(v.id, n))].includes(f)));
     const angles = VEHICLES.map((v) => `${v.id}: ${1 + angleNums.filter((n) => keysFor(v.id, n).some((k) => files.includes(k))).length}`);
     return `${found.length}/${VEHICLES.length} found. Missing: ${missing.join(', ') || 'none'}. Angles per vehicle: ${angles.join(', ')}. Unrecognised files in vehicles/: ${extra.join(', ') || 'none'}`;
+  });
+  await run('cast photos', async () => {
+    const bytes = await getObject('library/cast.json');
+    if (!bytes) return 'No cast list yet (it is built from seed/cast on first load).';
+    const cast = JSON.parse(Buffer.from(bytes).toString('utf8')) as {
+      name: string;
+      photoKeys: string[];
+    }[];
+    const broken: string[] = [];
+    await Promise.all(
+      cast.flatMap((c) =>
+        c.photoKeys.map(async (k) => {
+          if (!(await headObject(k))) broken.push(`${c.name} (${k})`);
+        })
+      )
+    );
+    if (broken.length) {
+      throw new Error(
+        `${cast.length} characters, ${broken.length} missing photos: ${broken.sort().join(', ')}`
+      );
+    }
+    return `${cast.length} characters, every photo found`;
   });
   await run('write test file', () => putObject(probe, 'ok', { contentType: 'text/plain' }));
   await run('read test file', async () => {
